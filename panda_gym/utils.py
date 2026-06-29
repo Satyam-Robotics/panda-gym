@@ -28,5 +28,6 @@ def angle_distance(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         np.ndarray: The geodesic distance between the angles.
     """
     assert a.shape == b.shape
-    dist = 1 - np.inner(a, b) ** 2
+    inner = (a * b).sum(axis=-1)  # element-wise dot product; np.inner gives (N,N) for batched input
+    dist = 1 - inner ** 2
     return dist

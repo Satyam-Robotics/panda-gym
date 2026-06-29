@@ -1,0 +1,889 @@
+%% Conference Paper
+%% "Can Classical ML Imitate Deep RL? A Policy-Distillation
+%%  Study on Goal-Conditioned Robotic Manipulation"
+%% Author: Satyam Singh  |  Template: IEEE two-column (IEEEtran)
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{subfig}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{cite}
+\usepackage{orcidlink}
+
+\newcommand{\eg}{\textit{e.g.},\ }
+\newcommand{\ie}{\textit{i.e.},\ }
+\newcommand{\etal}{\textit{et al.}}
+\newcommand{\dalpha}{\Delta\mathbf{a}}
+
+\title{Can Classical Machine Learning Imitate Deep Reinforcement Learning?\\
+A Policy-Distillation Study on Goal-Conditioned Robotic Manipulation}
+
+\author{
+  \IEEEauthorblockN{Satyam Singh\,\orcidlink{0009-0001-7676-9145}\textsuperscript{1,2},
+    Jitendra Adhikari\,\orcidlink{0000-0001-9728-5644}\textsuperscript{2},
+    Emon Barua\,\orcidlink{0000-0002-6746-4278}\textsuperscript{2}}
+  \IEEEauthorblockA{\textsuperscript{1}Automation and Robotics,\quad
+    \textsuperscript{2}Mechanical Engineering Department\\
+    Maulana Azad National Institute of Technology, Bhopal, India\\
+    24216061103@stu.manit.ac.in}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Deep reinforcement learning (RL) produces strong policies for robotic manipulation,
+but those policies are opaque neural networks that are costly to query and difficult to
+audit or certify for deployment. We ask whether lightweight, interpretable classical
+regressors can imitate such a policy well enough to control a robot arm. We train a
+Truncated Quantile Critics agent with Hindsight Experience Replay on five goal-conditioned
+tasks from the panda-gym benchmark, then distill the trained policy, entirely offline,
+into four classical models: linear regression, a support vector machine, a random forest,
+and gradient-boosted trees. Instead of regressing raw actions, we predict the step-to-step
+change in the commanded end-effector displacement, which substantially improves imitation
+fidelity. On the simplest reaching task, all four models reproduce the teacher's success rate
+exactly while remaining far easier to interpret. On contact-rich pushing, sliding, and
+pick-and-place tasks the fidelity degrades, and offline regression accuracy proves an
+unreliable predictor of closed-loop success. The hardest tasks expose a distillation
+cliff: once the RL teacher itself becomes unreliable, every classical student collapses
+with it. All code and training scripts are released to support reproducibility.
+\end{abstract}
+
+\begin{IEEEkeywords}
+policy distillation, imitation learning, reinforcement learning, robotic manipulation,
+goal-conditioned RL, TQC, HER, panda-gym
+\end{IEEEkeywords}
+
+\section{Introduction}
+\label{sec:intro}
+
+Robots that can manipulate objects in unstructured environments are a long-standing aim of
+applied robotics. Deep reinforcement learning has made this goal increasingly tangible.
+Algorithms like Soft Actor-Critic (SAC)~\cite{haarnoja2018sac}, Twin Delayed DDPG
+(TD3)~\cite{fujimoto2018td3}, and Truncated Quantile Critics
+(TQC)~\cite{kuznetsov2020controlling} learn superhuman policies from scratch, guided only
+by a scalar reward signal. Combined with Hindsight Experience Replay (HER)~\cite{her2017},
+they tackle sparse-reward goal-conditioned settings that were previously intractable.
+
+But deep RL policies have a problem. They are large neural networks: expensive to run,
+difficult to interpret, and notoriously sensitive to deployment conditions. For a practitioner
+who needs to audit what their robot is doing, or certify it for safety, a 256-unit MLP
+acting as a policy is poorly suited.
+
+Classical machine learning offers an alternative. LR is auditable by inspection. SVMs have
+bounded generalization guarantees. Random Forests expose feature importances. XGBoost can be
+profiled step by step. If a classical model can reliably imitate a trained RL policy,
+the practitioner combines RL's asymptotic training performance with a transparent,
+lightweight surrogate at deployment.
+
+This is the core premise of \textbf{policy distillation}~\cite{hinton2015distilling,rusu2015policy}.
+Prior work has mostly explored distillation between neural networks (teacher-student
+compression). We take the opposite direction: distill a deep neural RL policy into a
+hand-engineered classical regressor, entirely offline, from a behavioral dataset.
+
+\subsection{Contributions}
+
+\begin{enumerate}
+  \item We present a complete \textbf{offline distillation pipeline} from TQC+HER to classical
+        ML models, validated on the \texttt{panda-gym} robotic manipulation benchmark.
+  \item We introduce a \textbf{delta-action formulation}: predicting step-to-step action
+        change rather than absolute action, which substantially improves regression fit.
+  \item We demonstrate that on \textbf{PandaReach-v3}, all four classical models reproduce
+        100\% task-success rate, indistinguishable from the RL teacher at evaluation time.
+  \item We provide a \textbf{reproducible codebase} with training, distillation, and
+        evaluation scripts covering all five panda-gym tasks attempted in this study.
+\end{enumerate}
+
+The remainder of the paper is organized as follows. Section~\ref{sec:related} reviews
+related work. Section~\ref{sec:background} formalizes the problem. Section~\ref{sec:method}
+describes our pipeline. Section~\ref{sec:experiments} details the experimental setup and
+Section~\ref{sec:results} reports results. Section~\ref{sec:discussion} interprets findings.
+Section~\ref{sec:conclusion} concludes.
+
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Goal-Conditioned Reinforcement Learning for Manipulation}
+
+Goal-conditioned RL (GCRL) frames manipulation as a directed search: given a state and a
+desired goal, find an action that makes progress. The premise is simple. Executing it is not.
+
+The critical barrier was reward sparsity. In a typical manipulation task, the arm reaches
+the goal in perhaps one in a thousand random trajectories; a policy that never sees success
+cannot learn from it. Andrychowicz \etal~\cite{her2017} broke this barrier with Hindsight
+Experience Replay (HER): failed trajectories are relabeled with the state actually reached
+as a retrospective goal, manufacturing a dense training signal out of what looked like
+failure. Gallouédec \etal~\cite{gallouedec2021panda} built \texttt{panda-gym} on top of
+this foundation---six tasks arranged by difficulty, a unified API, reproducible across
+machines. TQC~\cite{kuznetsov2020controlling} then improved sample efficiency further by
+running an ensemble of distributional critics and truncating their tails, tightening the
+Q-value estimates that drive the policy gradient.
+
+\subsection{Policy Distillation and Imitation Learning}
+
+Rusu \etal~\cite{rusu2015policy} introduced policy distillation to compress a large teacher
+network into a smaller student; Hinton \etal~\cite{hinton2015distilling} made knowledge
+distillation a mainstream concept. Both treat distillation as a neural-to-neural operation.
+We do not.
+
+The simplest imitation baseline is Behavior Cloning (BC)~\cite{pomerleau1991bc}: collect
+state-action pairs from an expert, then train a supervised model to reproduce them. It
+works surprisingly well in low-complexity settings. The problem is compounding
+error---once the student wanders off the training distribution, small mistakes accumulate
+and the trajectory diverges. DAgger~\cite{ross2011dagger} addresses this with online
+data aggregation, querying the expert at states the student actually visits. We use a
+strictly offline approach instead: roll out the trained RL policy, log the resulting
+trajectories, and fit classical regressors on action deltas. To our knowledge, this
+offline delta-action formulation has not been systematically evaluated across a graded set
+of manipulation tasks in the \texttt{panda-gym} setting.
+
+\subsection{Interpretable Robot Control}
+
+Controllers that humans can read are a recurring theme in robotics. Mania
+\etal~\cite{mania2018simple} showed that simple random search over static linear
+policies---nothing more than a matrix multiply applied to the observation---could match or
+beat deep RL on standard MuJoCo locomotion benchmarks. Decision trees and rule-based
+controllers extend this further, exposing every decision path to inspection.
+
+Manipulation is harder. The state space is richer, contact dynamics are discontinuous,
+and the arm has to coordinate multiple degrees of freedom around a moving target. Whether
+classical models can operate at this level of complexity---and exactly where they
+break---is an open question. That is what we set out to answer.
+
+\section{Background and Problem Formulation}
+\label{sec:background}
+
+\subsection{Goal-Conditioned MDP}
+
+We model manipulation as a Goal-Conditioned Markov Decision Process (GCMDP)
+$\langle \mathcal{S}, \mathcal{G}, \mathcal{A}, T, r, \gamma \rangle$, where
+$\mathcal{S}$ is the state space, $\mathcal{G}$ the goal space, $\mathcal{A}$ the
+action space, $T$ the (unknown) transition dynamics, $r$ the reward, and $\gamma$ the
+discount factor.
+
+At each timestep $t$, the agent observes a dictionary:
+\begin{equation}
+  o_t = \{\mathbf{s}_t, \mathbf{g}_t^{\text{ach}}, \mathbf{g}_t^{\text{des}}\}
+\end{equation}
+where $\mathbf{s}_t \in \mathbb{R}^{n_s}$ is the robot state (end-effector pose plus
+velocities, optionally fingers width), $\mathbf{g}_t^{\text{ach}} \in \mathbb{R}^{n_g}$
+is the achieved goal, and $\mathbf{g}_t^{\text{des}} \in \mathbb{R}^{n_g}$ is the
+desired goal. The action $\mathbf{a}_t \in \mathbb{R}^{n_a}$ is an end-effector
+displacement (or joint angle target).
+
+Reward is sparse: $r_t = 0$ if $\|\mathbf{g}_t^{\text{ach}} - \mathbf{g}_t^{\text{des}}\| < \epsilon$
+(task success), and $r_t = -1$ otherwise.
+
+\subsection{Distillation as Regression}
+
+Let $\pi^*$ be a trained RL policy (the teacher). Given a dataset of trajectories
+$\mathcal{D} = \{(o_t, \mathbf{a}_t)\}$ collected by rolling out $\pi^*$, we want to
+learn a surrogate $\hat{\pi}$ that replicates $\pi^*$'s behavior.
+
+Na\"ively, we could regress actions directly: $\hat{\pi}(o_t) \approx \mathbf{a}_t$.
+We instead regress \textbf{action deltas}:
+\begin{equation}
+  \dalpha_t = \mathbf{a}_t - \mathbf{a}_{t-1}
+  \label{eq:delta_action}
+\end{equation}
+At inference time, the surrogate reconstructs the next action as
+$\hat{\mathbf{a}}_t = \hat{\mathbf{a}}_{t-1} + \hat{\pi}(\phi(o_t))$,
+where $\phi(\cdot)$ is a hand-engineered feature map (described in
+Section~\ref{sec:features}). This formulation exploits the temporal continuity
+of smooth motor commands and is substantially easier to fit.
+
+\section{Methodology}
+\label{sec:method}
+
+Our pipeline has four stages, each a distinct executable:
+
+\begin{enumerate}
+  \item \textbf{RL Training}: TQC+HER → \texttt{models/<env>/tqc.zip}
+  \item \textbf{Dataset Generation}: \texttt{test.py} → \texttt{results/log\_test\_<env>\_TQC\_*.csv}
+  \item \textbf{Distillation}: \texttt{distill.py} (scriptable form of \texttt{ml-linking.ipynb}) → \texttt{models/<MODEL>/<env>\_model.joblib}
+  \item \textbf{Evaluation}: \texttt{test\_ml.py} + \texttt{compare\_plot.py}
+\end{enumerate}
+
+\subsection{Stage 1: RL Teacher (TQC+HER)}
+
+We use TQC~\cite{kuznetsov2020controlling} from
+\texttt{sb3-contrib}~\cite{stable_baselines3} with Hindsight Experience Replay
+(future goal-selection strategy, $n=4$ relabeled goals per transition).
+
+\noindent\textbf{Key hyperparameters:}
+\begin{itemize}
+  \item Replay buffer: $10^6$ transitions
+  \item Batch size: 256; learning rate: $10^{-3}$; discount: $\gamma = 0.95$
+  \item Warmup: 1000 steps before learning begins
+  \item Policy: \texttt{MultiInputPolicy} (handles dict observations natively)
+  \item Training budget: $3 \times 10^4$ steps for Reach; $10^6$ steps for all other tasks
+\end{itemize}
+
+Training runs on a single NVIDIA RTX~2050 (4~GB VRAM). One task per run; no
+vectorized environments. At $\sim$40\% GPU utilization per task, two tasks can safely
+train in parallel. Checkpoints are saved every $10^5$ steps for safety.
+
+\subsection{Stage 2: Dataset Generation}
+
+We run $\pi^*$ for $N$ steps in the target environment, logging every transition to CSV.
+Each row contains: episode index, step index, reward, termination flags, the full
+observation vector (flattened \texttt{s}, \texttt{g\_ach}, \texttt{g\_des}), the
+action taken, and an \texttt{is\_success} flag propagated to every row of the episode.
+
+We keep \textbf{only successful episodes} during distillation training (Stage~3).
+This ensures the ML models learn only from demonstrations that actually solved the task,
+filtering out the exploration noise inherent in early RL rollouts.
+
+\subsection{Stage 3: Feature Engineering and Distillation Training}
+\label{sec:features}
+
+\subsubsection{Feature Engineering}
+
+The raw observation columns are supplemented with the following engineered features.
+All features are computable from a single timestep (plus the previous step's action
+and velocity):
+
+\begin{itemize}
+  \item \textbf{Goal error}: $\mathbf{e}_t = \mathbf{g}_t^{\text{ach}} - \mathbf{g}_t^{\text{des}}$
+        (signed per dimension)
+  \item \textbf{Goal distance}: $d_t = \|\mathbf{e}_t\|_2$ (scalar)
+  \item \textbf{Episode progress}: $p_t = t / T_{\max}$ (normalized step count)
+  \item \textbf{EE acceleration}: $\ddot{\mathbf{x}}_t = \dot{\mathbf{x}}_t - \dot{\mathbf{x}}_{t-1}$
+        (finite difference of velocity)
+  \item \textbf{Previous action}: $\mathbf{a}_{t-1}$ (memory feature for delta recovery)
+\end{itemize}
+
+Task-specific object observations (\eg object pose and velocity for Push, Slide) are
+included as-is. Column detection is automatic: the pipeline inspects the CSV header
+rather than hardcoding dimensionality, making it task-agnostic.
+
+\subsubsection{Regressors}
+
+We train four regressors on the delta-action target $\dalpha_t$:
+\begin{itemize}
+  \item \textbf{Linear Regression (LR)}: ordinary least squares; single fit call.
+  \item \textbf{SVM}: \texttt{SVR(kernel='rbf', C=1.0)} wrapped in
+        \texttt{MultiOutputRegressor} (one SVM per output dimension).
+  \item \textbf{Random Forest (RF)}: 100 trees, \texttt{MultiOutputRegressor}.
+  \item \textbf{XGBoost}: 200 boosting rounds, depth 6, LR $=0.1$,
+        \texttt{MultiOutputRegressor}.
+\end{itemize}
+
+All features are standardized with \texttt{StandardScaler} fit on training data only.
+The dataset is split 80/20 (train/test) with a fixed random seed for reproducibility.
+
+\subsection{Stage 4: Evaluation}
+
+Each distilled model is evaluated by replacing the RL policy with the classical model
+in a closed-loop control loop. At every step:
+\begin{equation}
+  \hat{\mathbf{a}}_t = \text{clip}\bigl(\hat{\mathbf{a}}_{t-1}
+    + \hat{\pi}\bigl(\phi(o_t)\bigr),\;
+    \mathbf{a}_{\min}, \mathbf{a}_{\max}\bigr)
+\end{equation}
+
+The \texttt{progress} feature uses $t / T^{\text{spec}}_{\max}$ at inference (knowable
+causally), rather than $t / T^{\text{ep}}$ used during training (only known after
+episode end). This causal substitution introduces a minor distribution shift but has not
+been observed to harm performance in practice.
+
+Evaluation metrics: task-success rate over $N$ episodes, mean episodic reward, and
+per-episode rolling success rate curves for visual comparison.
+
+\section{Experimental Setup}
+\label{sec:experiments}
+
+\subsection{Environments}
+
+We use \texttt{panda-gym}~v3.0.8~\cite{gallouedec2021panda}, which provides six
+goal-conditioned manipulation tasks using a simulated Franka Panda arm in PyBullet.
+The tasks are ordered by increasing difficulty:
+
+\begin{table}[htbp]
+  \centering
+  \caption{panda-gym task summary.}
+  \label{tab:tasks}
+  \begin{tabular}{lccl}
+    \toprule
+    Task & $n_a$ & $n_g$ & Description \\
+    \midrule
+    Reach         & 3 & 3 & Move EE to a target point \\
+    Push          & 3 & 3 & Push a block to a target \\
+    Slide         & 3 & 3 & Slide a puck to a target zone \\
+    PickAndPlace  & 4 & 3 & Grasp and place a block \\
+    Stack         & 4 & 6 & Stack one block on another \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure*}[htbp]
+  \centering
+  \subfloat[Reach]{\includegraphics[width=0.18\textwidth]{images/Reach.png}}\hfil
+  \subfloat[Push]{\includegraphics[width=0.18\textwidth]{images/Push.png}}\hfil
+  \subfloat[Slide]{\includegraphics[width=0.18\textwidth]{images/Slide.png}}\hfil
+  \subfloat[PickAndPlace]{\includegraphics[width=0.18\textwidth]{images/PickAndPlace.png}}\hfil
+  \subfloat[Stack]{\includegraphics[width=0.18\textwidth]{images/Stack.png}}
+  \caption{panda-gym manipulation tasks~\cite{hf_reach,hf_push,hf_slide,hf_pnp,hf_stack}.}
+  \label{fig:task_renders}
+\end{figure*}
+
+All tasks use \textbf{end-effector control} (Cartesian displacement) and \textbf{sparse
+reward}. PickAndPlace and Stack additionally expose a binary gripper command
+(4-dimensional action space). Goals are randomized per episode. Fig.~\ref{fig:task_renders}
+shows renders of all five tasks.
+
+\subsection{Hardware and Software}
+
+\begin{itemize}
+  \item GPU: NVIDIA RTX~2050 (4~GB VRAM, CUDA~12.4)
+  \item CPU: Intel Core~i5 (8~threads)
+  \item RAM: 16~GB
+  \item OS: Ubuntu 24.04; Python~3.12; PyTorch~2.5.1; numpy~2.4.6
+  \item RL stack: \texttt{stable-baselines3}~2.8.0, \texttt{sb3-contrib}~2.8.0
+  \item ML stack: \texttt{scikit-learn}~1.x, \texttt{xgboost} (CPU build)
+  \item Simulator: PyBullet~3.25; gymnasium~1.2.3
+\end{itemize}
+
+\subsection{Evaluation Protocol}
+
+For each model (TQC, LR, SVM, RF, XGBoost), we run 100 evaluation episodes per task.
+We report:
+\begin{enumerate}
+  \item \textbf{R$^2$ score} on the held-out 20\% test split (measures regression fit
+        on the offline dataset).
+  \item \textbf{Task-success rate} from closed-loop control in the actual simulator
+        (measures whether offline fit translates to online performance).
+  \item \textbf{Rolling success rate curves} (window = 20 episodes) for all models
+        on the same axes, produced by \texttt{compare\_plot.py}.
+\end{enumerate}
+
+\section{Results}
+\label{sec:results}
+
+\subsection{PandaReach-v3: Proof of Concept}
+
+Table~\ref{tab:reach_r2} shows offline regression performance on the held-out test split.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Offline R$^2$ score on \texttt{PandaReach-v3} (delta-action target).}
+  \label{tab:reach_r2}
+  \begin{tabular}{lc}
+    \toprule
+    Model & R$^2$ \\
+    \midrule
+    Linear Regression & 0.81 \\
+    SVM (RBF)         & 0.95 \\
+    Random Forest     & 0.98 \\
+    XGBoost           & 0.98 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Even LR, the weakest model, explains 81\% of the delta-action variance. SVM, RF, and
+XGBoost push this to 95--98\%. Notably, the two tree-ensemble methods tie at $0.98$,
+suggesting a performance ceiling on this task given our feature set.
+
+Table~\ref{tab:reach_sr} shows the closed-loop task-success rate. All four distilled
+models match the TQC teacher exactly.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Task-success rate on \texttt{PandaReach-v3} (100 eval episodes).}
+  \label{tab:reach_sr}
+  \begin{tabular}{lcc}
+    \toprule
+    Model          & Success Rate & Matches RL? \\
+    \midrule
+    TQC+HER (teacher) & 100\%      & ---         \\
+    Linear Regression& 100\%      & \checkmark  \\
+    SVM (RBF)        & 100\%      & \checkmark  \\
+    Random Forest    & 100\%      & \checkmark  \\
+    XGBoost          & 100\%      & \checkmark  \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{images/compare_PandaReach-v3.png}
+  \caption{Rolling success rate on \texttt{PandaReach-v3}.}
+  \label{fig:reach_compare}
+\end{figure}
+
+\subsection{Harder Tasks: Push and Slide}
+\label{sec:harder}
+
+The full pipeline---TQC+HER training ($10^6$ steps),
+distillation, and closed-loop evaluation---is reported for \texttt{PandaPush-v3} and
+\texttt{PandaSlide-v3}. \texttt{PandaPickAndPlace-v3} is reported in
+Section~\ref{sec:pnp_flip}; \texttt{PandaStack-v3}, where the teacher itself
+fails to learn, is reported separately in Section~\ref{sec:stack}.
+Table~\ref{tab:harder_r2} reports offline R$^2$ on
+the held-out split; Table~\ref{tab:harder_sr} reports the closed-loop task-success rate
+over 100 evaluation episodes.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Offline R$^2$ (delta-action) across task difficulty.}
+  \label{tab:harder_r2}
+  \begin{tabular}{lccc}
+    \toprule
+    Model & Reach & Push & Slide \\
+    \midrule
+    Linear Regression & 0.81 & 0.57 & 0.46 \\
+    SVM (RBF)         & 0.95 & 0.83 & 0.74 \\
+    Random Forest     & 0.98 & 0.90 & 0.80 \\
+    XGBoost           & 0.98 & 0.91 & 0.81 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Closed-loop task-success rate (100 eval episodes).}
+  \label{tab:harder_sr}
+  \begin{tabular}{lccc}
+    \toprule
+    Model & Reach & Push & Slide \\
+    \midrule
+    TQC+HER (teacher)  & 100\% & 100\% & 50\% \\
+    Linear Regression & 100\% & 18\%  & 10\% \\
+    SVM (RBF)         & 100\% & 81\%  & 28\% \\
+    Random Forest     & 100\% & 84\%  & 11\% \\
+    XGBoost           & 100\% & 76\%  & 23\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Three findings stand out.
+
+\noindent\textbf{Offline fidelity degrades monotonically with task difficulty.}
+Every model's R$^2$ falls as we move Reach $\rightarrow$ Push $\rightarrow$ Slide
+(Table~\ref{tab:harder_r2}). Linear Regression degrades fastest ($0.81 \rightarrow 0.46$),
+consistent with the increasingly non-linear state--action relationship of contact-rich
+manipulation; the tree ensembles retain the highest offline R$^2$ throughout.
+
+\noindent\textbf{Linear Regression collapses in closed loop.} Despite a non-trivial
+offline R$^2$ of $0.57$ on Push, LR drives the arm to only an $18\%$ success rate
+($10\%$ on Slide). A linear delta-action map accumulates small per-step errors that
+compound over an episode, pushing the controller off the demonstration manifold---the
+classic covariate-shift failure of behavior cloning.
+
+\noindent\textbf{Offline R$^2$ does not predict closed-loop success.} The two metrics
+rank the models differently, and increasingly so with difficulty. On Push, Random Forest
+yields the best controller ($84\%$) even though XGBoost has the higher R$^2$. On Slide the
+inversion is dramatic: the RBF-SVM, with the \emph{lowest} offline R$^2$ among the
+non-linear models ($0.74$), is by far the most robust controller ($28\%$), while Random
+Forest (second-highest R$^2$, $0.80$) nearly falls to LR's level ($11\%$). We
+attribute this to the smoother interpolation of an RBF-kernel SVM: off the training
+distribution it extrapolates gently, whereas a piecewise-constant forest can emit large,
+destabilizing action jumps that compound in the closed loop.
+
+Note also that the TQC teacher itself succeeds on only $50\%$ of Slide episodes under
+deterministic evaluation: Slide is hard even for the teacher, so the distilled students
+imitate an imperfect demonstrator. Relative to the teacher, the best student recovers
+$84\%$ of its success on Push but only $56\%$ on Slide.
+
+These results partially refute our earlier conjecture that tree ensembles would ``hold on
+longer'' than simpler models: on the hardest task evaluated, the RBF-SVM, not the
+forests, is the most reliable distilled controller. Figures~\ref{fig:push_compare}
+and~\ref{fig:slide_compare} show the rolling success-rate curves.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{images/compare_PandaPush-v3.png}
+  \caption{Rolling success rate on \texttt{PandaPush-v3}.}
+  \label{fig:push_compare}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{images/compare_PandaSlide-v3.png}
+  \caption{Rolling success rate on \texttt{PandaSlide-v3}.}
+  \label{fig:slide_compare}
+\end{figure}
+
+\subsection{PickAndPlace: The Distillation Cliff}
+\label{sec:pnp_flip}
+
+The pipeline is also evaluated on \texttt{PandaPickAndPlace-v3}, the remaining
+4-dimensional (gripper-actuated) task besides Stack. The teacher success rate under
+deterministic evaluation is $52\%$, so the dataset-generation stage used a larger episode
+budget (1000 episodes) to collect enough successful trajectories: $4061$ usable rows after
+the success-filter.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Offline R$^2$ (delta-action) on PickAndPlace.}
+  \label{tab:pnp_flip_r2}
+  \begin{tabular}{lc}
+    \toprule
+    Model & PickAndPlace \\
+    \midrule
+    Linear Regression & 0.49 \\
+    SVM (RBF)         & 0.70 \\
+    Random Forest     & 0.77 \\
+    XGBoost           & 0.79 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Closed-loop task-success rate on PickAndPlace (100 eval episodes).}
+  \label{tab:pnp_flip_sr}
+  \begin{tabular}{lc}
+    \toprule
+    Model & PickAndPlace \\
+    \midrule
+    TQC+HER (teacher)  & 52\% \\
+    Linear Regression &  6\% \\
+    SVM (RBF)         & 30\% \\
+    Random Forest     & 31\% \\
+    XGBoost           & 27\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{images/compare_PandaPickAndPlace-v3.png}
+  \caption{Rolling success rate on \texttt{PandaPickAndPlace-v3}.}
+  \label{fig:pnp_compare}
+\end{figure}
+
+\noindent\textbf{PickAndPlace: the tree ensembles recover.} Unlike Slide, where RF nearly
+failed, RF is the \emph{best} distilled controller on PickAndPlace ($31\%$), narrowly
+ahead of SVM ($30\%$) and XGBoost ($27\%$); LR again collapses ($6\%$). Relative to the
+teacher's $52\%$, the best student recovers $60\%$ of its performance---worse than
+Push's $84\%$ relative recovery but markedly better than Slide's $56\%$. The
+ensembles' rebound likely reflects PickAndPlace's grasp-then-transport structure, which is more
+geometrically smooth (closer to Reach/Push) than Slide's momentum-driven contact dynamics.
+
+\noindent\textbf{PickAndPlace marks the onset of the distillation cliff.} On Push and Slide, the spread
+between the best and worst distilled model was wide ($66$ and $18$ points respectively), giving
+clear guidance on model selection. On PickAndPlace the spread narrows to $25$ points and
+best-model relative recovery ($60\%$ of the teacher's $52\%$) falls behind Push's $84\%$.
+Distillation still works here---there is a clear best-model ordering---but the gains are
+shrinking as task complexity grows. Section~\ref{sec:stack} reports the hard floor: a task
+where the RL teacher itself fails to learn, removing any behavioral signal for distillation
+to imitate.
+
+\subsection{Stack: When the Teacher Never Learns}
+\label{sec:stack}
+
+\texttt{PandaStack-v3} is the only task where we trained the TQC+HER teacher for the
+standard $10^6$ steps but could not proceed to distillation at all. Two independent
+signals point to the same conclusion: the policy never learned to stack.
+
+\noindent\textbf{Training-time signal.} The rollout success rate (a stochastic,
+exploration-noise-included statistic) hovered between $2$--$5\%$ for the bulk of
+training and had decayed to $0\%$ in the final logged windows---no upward trend at any
+point in the run.
+
+\noindent\textbf{Evaluation-time signal.} We ran the deterministic policy for $636$
+episodes (our standard budget for harder tasks is $\geq 1000$;
+we stopped early once the pattern below was unambiguous). Table~\ref{tab:stack_steps}
+breaks down every recorded ``success'' by episode length.
+
+\begin{table}[htbp]
+  \centering
+  \caption{PandaStack-v3: episode length of every successful episode (636 eval episodes).}
+  \label{tab:stack_steps}
+  \begin{tabular}{lcc}
+    \toprule
+    Episode length (steps) & Count & Share of successes \\
+    \midrule
+    1  & 25 & 96\% \\
+    2  & 1  & 4\%  \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+All $26$ successes ($4.1\%$ overall, Fig.~\ref{fig:stack_compare}) resolved in one or two
+steps---too fast for the arm to have moved a block anywhere. These are not demonstrations
+of stacking; they are episodes where the randomized initial block placement already
+satisfied the $6$-dimensional goal tolerance by chance. Every episode that required the
+arm to actually act (the remaining $610$, all running the full $100$-step horizon) failed.
+
+Filtering to successful episodes---the same success-only procedure used across the
+pipeline---yields only $27$ rows here. \texttt{distill.py}'s $500$-row
+minimum exists precisely to reject datasets this thin, and it would correctly do so:
+there is no genuine behavioral signal to imitate, only luck. We therefore did not attempt
+distillation for Stack; reporting fabricated R$^2$/success-rate numbers from $27$ rows of
+non-control would misrepresent the method.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\columnwidth]{images/compare_PandaStack-v3.png}
+  \caption{TQC teacher rolling success rate on \texttt{PandaStack-v3}.}
+  \label{fig:stack_compare}
+\end{figure}
+
+\noindent\textbf{Stack exposes the floor beneath the distillation cliff.}
+Stack's richer $6$-dimensional goal space does not make it behave like PickAndPlace,
+where a $52\%$ teacher still left a clear, learnable signal.
+Stack is qualitatively worse: where PickAndPlace's teacher produced enough genuine
+successes for meaningful imitation, Stack's teacher, after $10^6$ steps, produces none.
+The distillation cliff has a floor---a teacher that has not learned the task at all---and
+Stack is the first task in our benchmark to fall through it. We discuss the implication
+for our method's preconditions in Section~\ref{sec:discussion}.
+
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Why Delta-Action Works}
+
+Raw actions from a TQC policy are continuous but highly non-stationary: the agent
+accelerates, decelerates, and reverses as the goal geometry changes across episodes.
+Predicting the absolute action $\mathbf{a}_t$ requires the model to internalize the
+entire goal-conditioned velocity profile. Predicting $\dalpha_t$ instead requires
+only the local derivative---how much should the command change from the last step.
+This is a far smoother, lower-variance target. The high R$^2$ scores (especially for
+LR, which is strictly linear) confirm that the delta-action target is well-suited
+to classical regression.
+
+\subsection{Feature Importance Story}
+
+On Reach, the dominant features are unsurprising. Goal error---the signed per-dimension
+difference between where the end-effector is and where it needs to be---tells the model
+which direction to move. Goal distance provides the scalar magnitude, scaling the command
+down as the arm converges. Episode progress and EE acceleration play secondary roles.
+
+Previous action is different. Without it, the model has no memory of where it just
+commanded the arm to go, so it cannot reconstruct the delta and the closed-loop trajectory
+wanders. It is the load-bearing feature in the integration chain. Its absence breaks the
+controller even when every other feature is correct.
+
+On harder tasks the picture shifts. Object position and velocity---the puck for Slide,
+the block for Push and PickAndPlace---likely become the dominant drivers, since the arm
+must react to where the \emph{object} is, not just where the end-effector is. RF and
+XGBoost expose feature importances directly, which makes a per-task importance analysis a
+natural next step. We leave that analysis to future work.
+
+\subsection{Interpretability Gains}
+
+A deployed LR policy is a matrix multiply. Literally: one weight per feature per action
+dimension, readable by a human in seconds. If the Push controller responds to gripper
+width---a feature that should be irrelevant on a task with no gripper actuation---that
+anomaly appears directly in the weight matrix. No attribution method needed, no saliency
+map, no post-hoc explanation. Just numbers.
+
+SVM inference is a weighted sum of kernel evaluations. Slightly harder to read, but still
+finite and inspectable. RF and XGBoost go further: feature importances, individual trees,
+decision paths---all available without any additional tooling.
+
+A 256-unit MLP offers none of this. Its weights encode a distributed representation that
+cannot be directly interpreted. Practitioners who need to certify a robot controller,
+audit it for biased behavior, or satisfy a safety standard requiring human-readable
+logic have no direct path with a neural policy. With a linear one, they do.
+
+\subsection{Limitations}
+
+\begin{itemize}
+  \item \textbf{Offline distribution shift.} The ML models train on a fixed dataset of
+        successful RL demonstrations. Out in the closed loop, any small prediction error
+        shifts the arm onto a state the model was never trained on---and from there, errors
+        compound. This is the covariate-shift pathology of behavior cloning, and offline
+        R$^2$ cannot detect it. Our Slide results illustrate the problem vividly: RF achieves
+        the second-highest offline R$^2$ but nearly collapses in closed-loop control.
+
+  \item \textbf{Progress feature mismatch.} At training time, episode progress is
+        $t / T^{\text{ep}}$---the normalized position within the actual episode, known only
+        once the episode ends. At inference we substitute $t / T^{\text{spec}}_{\max}$, a
+        causal estimate using the environment's maximum step count. On Reach this is fine,
+        since successful episodes typically run nearly to the time limit. On harder tasks,
+        where the arm may succeed early and leave a long tail of unused steps, the mismatch
+        grows. We have not observed a measurable performance drop from it, but it remains
+        an uncontrolled distribution shift.
+
+  \item \textbf{Dataset size and quality.} On Reach, 30k training steps is enough to fill
+        a clean dataset. On harder tasks trained for $10^6$ steps, the picture is messier:
+        the policy is still learning for much of that period, so early episodes contribute
+        lower-quality demonstrations. Filtering to successful episodes helps, but cannot
+        fully decouple dataset quality from teacher maturity.
+
+  \item \textbf{A minimally competent teacher is a precondition.} The entire method rests
+        on one assumption: the RL teacher has learned enough to produce \emph{real} successful
+        demonstrations. Stack breaks this assumption cleanly. After $10^6$ training steps,
+        TQC+HER had not learned to stack; the handful of ``successes'' in evaluation were
+        episodes where the random initial placement already satisfied the goal tolerance, not
+        episodes where the arm did anything useful. There is no signal to distill from, and
+        no classical model---or any model---can manufacture one. This is a precondition of
+        offline imitation learning in general, not a weakness specific to classical regressors.
+\end{itemize}
+
+\subsection{Why Distill at All? Can We Not Just Ship the RL Teacher?}
+
+Fair question. If TQC+HER already achieves 100\% on Reach and 100\% on Push, why add
+another step? Just ship the network.
+
+The answer is that training performance and deployment constraints are different problems.
+A 256-unit MLP has to run at every control timestep, potentially on embedded hardware with
+hard real-time budgets and no GPU. That is already a friction point. The deeper issue is
+opacity: when the robot does something unexpected, a neural policy cannot be inspected to
+find out why. There is no weight you can look at, no rule to flag, no path through the
+logic to trace. Certifying it for safety-critical applications---medical robotics, shared
+human-robot workspaces, anything with regulatory requirements---is currently an open
+research problem, not a solved engineering task.
+
+A linear regressor is a matrix multiply. Its weights are numbers a practitioner can
+read, and they directly answer the question: which features drive which actions, and by
+how much? A gripper-width term appearing in a position-control dimension would be
+immediately visible---and fixable. An SVM is a weighted sum of kernel evaluations. An RF
+can be inspected tree by tree.
+
+Distillation is not about beating the teacher. It never could be. It is about taking the
+competence the teacher learned through expensive RL training and casting it into a form
+that satisfies the constraints the neural network cannot meet.
+
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+
+We presented a complete offline distillation pipeline that converts a trained TQC+HER
+deep RL policy into a classical ML regressor without any interaction with the RL training
+loop. On the simplest \texttt{panda-gym} task (Reach), all four classical models achieve
+100\% task-success, matching the RL teacher while being orders of magnitude more
+interpretable.
+
+The key technical insight is that predicting \textbf{action deltas} rather than raw
+actions makes the regression problem tractable even for a linear model, with R$^2 = 0.81$
+for LR and $0.98$ for RF and XGBoost.
+
+All five \texttt{panda-gym} tasks attempted have now been evaluated; \texttt{PandaStack-v3} is the
+one case where the RL teacher itself failed to learn within $10^6$ steps, so
+distillation could not be evaluated (Section~\ref{sec:stack}). Our immediate next steps
+are:
+\begin{enumerate}
+  \item Retrain \texttt{PandaStack-v3} for substantially longer (or with a curriculum)
+        to obtain a teacher with genuine, non-trivial successes, then re-run the
+        distillation pipeline---testing whether a competent Stack teacher behaves more
+        like PickAndPlace or harder.
+  \item Investigate why the SVM's smoother kernel interpolation outperforms the
+        higher-R$^2$ tree ensembles in closed-loop control on Slide, while the
+        same ensembles win on Push and PickAndPlace.
+  \item Extract RF/XGBoost feature importances to build a per-task interpretability story.
+  \item Explore whether DAgger-style online data collection closes the offline distribution
+        shift gap on harder tasks.
+\end{enumerate}
+
+This work demonstrates that deep RL and classical ML are not mutually exclusive:
+RL remains the best \emph{training} algorithm for sparse-reward manipulation, but classical
+regression can serve as a lightweight, interpretable \emph{deployment} artifact, at least
+for lower-complexity tasks.
+
+\section*{Acknowledgments}
+The authors thank Quentin Gallouédec for the \texttt{panda-gym} benchmark~\cite{gallouedec2021panda}
+and the Stable Baselines3 team~\cite{stable_baselines3} for the TQC+HER implementation.
+
+\begin{thebibliography}{16}
+
+\bibitem{haarnoja2018sac}
+T.~Haarnoja, A.~Zhou, P.~Abbeel, and S.~Levine,
+``Soft actor-critic: Off-policy maximum entropy deep reinforcement learning with a
+stochastic actor,''
+\textit{International Conference on Machine Learning (ICML)},
+pp.~1856--1865, 2018.
+
+\bibitem{fujimoto2018td3}
+S.~Fujimoto, H.~van Hoof, and D.~Meger,
+``Addressing function approximation error in actor-critic methods,''
+\textit{International Conference on Machine Learning (ICML)},
+pp.~1582--1591, 2018.
+
+\bibitem{kuznetsov2020controlling}
+A.~Kuznetsov, P.~Shvechikov, A.~Grishin, and D.~Vetrov,
+``Controlling overestimation bias with truncated mixture of continuous distributional
+quantile critics,''
+\textit{International Conference on Machine Learning (ICML)},
+pp.~5556--5566, 2020.
+
+\bibitem{her2017}
+M.~Andrychowicz \etal,
+``Hindsight experience replay,''
+\textit{Advances in Neural Information Processing Systems (NeurIPS)},
+vol.~30, 2017.
+
+\bibitem{hinton2015distilling}
+G.~Hinton, O.~Vinyals, and J.~Dean,
+``Distilling the knowledge in a neural network,''
+\textit{NIPS Deep Learning and Representation Learning Workshop},
+2015. arXiv:1503.02531.
+
+\bibitem{rusu2015policy}
+A.~A.~Rusu \etal,
+``Policy distillation,''
+\textit{International Conference on Learning Representations (ICLR)},
+2016. arXiv:1511.06295.
+
+\bibitem{gallouedec2021panda}
+Q.~Gallouédec, N.~Cazin, E.~Dellandréa, and L.~Chen,
+``panda-gym: Open-source goal-conditioned environments for robotic learning,''
+\textit{4th Robot Learning Workshop: Self-Supervised and Lifelong Learning (NeurIPS)},
+2021. arXiv:2106.13687.
+
+\bibitem{pomerleau1991bc}
+D.~A.~Pomerleau,
+``Efficient training of artificial neural networks for autonomous navigation,''
+\textit{Neural Computation}, vol.~3, no.~1, pp.~88--97, 1991.
+
+\bibitem{ross2011dagger}
+S.~Ross, G.~J.~Gordon, and D.~Bagnell,
+``A reduction of imitation learning and structured prediction to no-regret online
+learning,''
+\textit{International Conference on Artificial Intelligence and Statistics (AISTATS)},
+pp.~627--635, 2011.
+
+\bibitem{mania2018simple}
+H.~Mania, A.~Guy, and B.~Recht,
+``Simple random search of static linear policies is competitive for reinforcement
+learning,''
+\textit{Advances in Neural Information Processing Systems (NeurIPS)},
+vol.~31, 2018.
+
+\bibitem{stable_baselines3}
+A.~Raffin \etal,
+``Stable-Baselines3: Reliable reinforcement learning implementations,''
+\textit{Journal of Machine Learning Research}, vol.~22, no.~268, pp.~1--8, 2021.
+
+\bibitem{hf_reach}
+Stable-Baselines3 Contributors and Q.~Gallouédec,
+``TQC agent playing PandaReach-v1 (model repository),''
+\textit{Hugging Face}, 2023. [Online]. Available:
+\url{https://huggingface.co/sb3/tqc-PandaReach-v1}. [Accessed: Jun. 22, 2026].
+
+\bibitem{hf_push}
+Stable-Baselines3 Contributors and Q.~Gallouédec,
+``TQC agent playing PandaPush-v1 (model repository),''
+\textit{Hugging Face}, 2023. [Online]. Available:
+\url{https://huggingface.co/sb3/tqc-PandaPush-v1}. [Accessed: Jun. 22, 2026].
+
+\bibitem{hf_slide}
+Stable-Baselines3 Contributors and Q.~Gallouédec,
+``TQC agent playing PandaSlide-v1 (model repository),''
+\textit{Hugging Face}, 2023. [Online]. Available:
+\url{https://huggingface.co/sb3/tqc-PandaSlide-v1}. [Accessed: Jun. 22, 2026].
+
+\bibitem{hf_pnp}
+Stable-Baselines3 Contributors and Q.~Gallouédec,
+``TQC agent playing PandaPickAndPlace-v1 (model repository),''
+\textit{Hugging Face}, 2023. [Online]. Available:
+\url{https://huggingface.co/sb3/tqc-PandaPickAndPlace-v1}. [Accessed: Jun. 22, 2026].
+
+\bibitem{hf_stack}
+Stable-Baselines3 Contributors and Q.~Gallouédec,
+``TQC agent playing PandaStack-v1 (model repository),''
+\textit{Hugging Face}, 2023. [Online]. Available:
+\url{https://huggingface.co/sb3/tqc-PandaStack-v1}. [Accessed: Jun. 22, 2026].
+
+\end{thebibliography}
+
+\end{document}

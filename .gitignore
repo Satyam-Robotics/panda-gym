@@ -7,3 +7,11 @@ _build/
 build/
 .DS_Store
 sandbox
+models/
+results/
+Research-Work/*.aux
+Research-Work/*.log
+Research-Work/*.out
+Research-Work/*.fdb_latexmk
+Research-Work/*.fls
+Research-Work/*.synctex.gz

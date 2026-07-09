@@ -7,3 +7,5 @@ _build/
 build/
 .DS_Store
 sandbox
+models/
+results/
